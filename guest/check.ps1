@@ -1,0 +1,13 @@
+# Prints the state of the virtual machine as key=value lines. Changes nothing.
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$ProgressPreference = 'SilentlyContinue'
+$video = Get-CimInstance Win32_VideoController | Select-Object -First 1
+$mouse = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object InstanceId -like 'USB\VID_0627&PID_0001\89126-*' | Select-Object -First 1
+"arch=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
+"build=" + [Environment]::OSVersion.Version.Build
+"gpu=" + $video.Name
+"resolution={0}x{1}" -f $video.CurrentHorizontalResolution, $video.CurrentVerticalResolution
+"driver3d=" + $(if ((Get-Service VioGpu3D -ErrorAction SilentlyContinue).Status -eq 'Running') { 'running' } else { 'no' })
+"monitors=" + @(Get-PnpDevice -PresentOnly -Class Monitor -ErrorAction SilentlyContinue).Count
+"relativemouse=" + $(if (-not $mouse) { 'absent' } elseif ($mouse.Status -eq 'OK') { 'on' } else { 'off' })
+"session=" + $(if (Get-Process explorer -ErrorAction SilentlyContinue) { 'yes' } else { 'no' })

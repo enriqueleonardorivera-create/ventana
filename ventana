@@ -1,0 +1,482 @@
+#!/bin/zsh
+# Ventana: makes a Windows 11 ARM virtual machine in UTM feel like a Mac app.
+# UTM (https://github.com/utmapp/UTM) does the virtualization; this script tunes it and builds the launcher.
+# Run ./ventana help for the commands.
+emulate -L zsh
+set -euo pipefail
+
+HERE=${0:A:h}
+CMD=${(q)0}; [[ $0 == $HOME/* ]] && CMD="~/${(q)${0#$HOME/}}"      # how to call this script, for the messages
+SUPPORT="$HOME/Library/Application Support/Ventana"
+DRIVER_VERSION=v0.6
+DRIVER_URL="https://github.com/utmapp/viogpu-wddm/releases/download/$DRIVER_VERSION/viogpu3d-arm64x-signed.zip"
+DRIVER_SHA256=723131a1d0a8b7f01037b7efe3b6ac7b90f034734460885fba0edd7d8c75425f
+MIN_UTM=5.0.9
+WINDOWS_GUIDE=https://docs.getutm.app/guides/windows/
+SNAPSHOT="Antes de Ventana / Before Ventana"
+BUNDLE_PREFIX=ventana.launcher
+APPS=/Applications
+
+# ---------------------------------------------------------------- messages
+
+SPANISH=0
+[[ $(defaults read -g AppleLanguages 2>/dev/null | tr -d ' "(\n') == es* ]] && SPANISH=1
+m() { if (( SPANISH )); then print -r -- "$1"; else print -r -- "$2"; fi; }          # m "español" "English"
+step() { print; print -r -- "==> $(m "$1" "$2")"; }
+die() { print -r -- "✗ $(m "$1" "$2")" >&2; exit 1; }
+confirm() {   # confirm "español" "English" [optional]: with nobody to answer, an optional question counts as no
+  (( ASSUME_YES )) && return 0
+  local answer
+  print -rn -- "$(m "$1 [s/N] " "$2 [y/N] ")"
+  if ! read -r answer; then
+    print
+    [[ ${3:-} == optional ]] && return 1
+    die "No hay quién conteste aquí, así que no cambié nada en Windows. Si estás de acuerdo, repite con --yes." \
+        "There is nobody to answer here, so nothing was changed in Windows. If you agree, repeat with --yes."
+  fi
+  [[ $answer == [sSyY]* ]]
+}
+
+usage() {
+  m "Uso: $CMD COMANDO [opciones]
+
+  install              ajusta la máquina virtual y crea la app que la abre
+  status               muestra cómo está la máquina virtual (no cambia nada)
+  scale PORCENTAJE     cambia el tamaño de las cosas en Windows (por ejemplo 200)
+  mac-folder           pone en el escritorio de Windows una carpeta con tus archivos de la Mac
+  clean                borra la copia de seguridad que hizo install
+  undo                 quita la app; con --restore también regresa Windows a como estaba
+
+Opciones:
+  --vm NOMBRE          máquina virtual de UTM (si no, pregunta)
+  --app-name NOMBRE    nombre de la app (si no, el de la máquina virtual)
+  --icon ARCHIVO       ícono .png de 1024 px o .icns para la app
+  --no-gpu             no toca el driver de video ni la pantalla
+  --no-snapshot        no hace copia de seguridad antes de empezar
+  --yes                no pregunta nada" \
+"Usage: $CMD COMMAND [options]
+
+  install              tunes the virtual machine and builds the app that opens it
+  status               shows the state of the virtual machine (changes nothing)
+  scale PERCENT        changes the size of things in Windows (for example 200)
+  mac-folder           puts a folder with your Mac files on the Windows desktop
+  clean                deletes the backup that install made
+  undo                 removes the app; with --restore also takes Windows back to how it was
+
+Options:
+  --vm NAME            UTM virtual machine (asks otherwise)
+  --app-name NAME      name of the app (the virtual machine's name otherwise)
+  --icon FILE          1024 px .png or .icns icon for the app
+  --no-gpu             leaves the video driver and the display alone
+  --no-snapshot        makes no backup before starting
+  --yes                asks nothing"
+}
+
+# ---------------------------------------------------------------- UTM (AppleScript)
+
+# utm 'AppleScript body' [arguments]: inside it, `vm` is the virtual machine and `args` the arguments.
+utm() {
+  local body=$1; shift
+  osascript - "$VM" "$@" <<OSA
+on run argv
+  set args to rest of argv
+  with timeout of 300 seconds
+    tell application "UTM"
+      set vm to virtual machine id (item 1 of argv)
+      $body
+    end tell
+  end timeout
+end run
+OSA
+}
+vm_status() { utm 'return (status of vm) as text'; }
+
+no_windows() {
+  m "Falta un paso: todavía no tienes Windows en UTM. Ventana no puede instalarlo por ti, porque Windows es de Microsoft.
+
+  1. Baja el instalador de Windows 11 ARM. Lo más fácil es con CrystalFetch, gratis; la guía de UTM trae el enlace.
+  2. En UTM, crea una máquina con el botón «+» → Virtualizar → Windows, y elige ese instalador.
+  3. Deja marcada la casilla «Install drivers and SPICE tools».
+  4. Termina de configurar Windows hasta llegar al escritorio.
+  5. Vuelve a correr Ventana igual que ahora.
+
+  Guía de UTM: $WINDOWS_GUIDE" \
+"One step is missing: there is no Windows in UTM yet. Ventana cannot install it for you, because Windows belongs to Microsoft.
+
+  1. Get the Windows 11 ARM installer. The easiest way is CrystalFetch, which is free; UTM's guide has the link.
+  2. In UTM, create a virtual machine with the “+” button → Virtualize → Windows, and choose that installer.
+  3. Leave “Install drivers and SPICE tools” checked.
+  4. Finish setting Windows up until you reach the desktop.
+  5. Run Ventana again the same way.
+
+  UTM's guide: $WINDOWS_GUIDE"
+  if [[ $command == install ]] && confirm "¿Abro la guía?" "Open the guide?" optional; then open "$WINDOWS_GUIDE"; fi
+  exit 1
+}
+
+choose_vm() {
+  local list line
+  list=$(osascript -e 'tell application "UTM"
+    set out to ""
+    repeat with v in virtual machines
+      if (backend of v) is qemu then set out to out & (id of v) & tab & (name of v) & linefeed
+    end repeat
+    return out
+  end tell') || die "No pude hablar con UTM. Si macOS preguntó por el permiso, acéptalo y vuelve a intentar." \
+                    "Could not talk to UTM. If macOS asked for permission, allow it and try again."
+  local -a lines; lines=("${(@f)list}"); lines=(${lines:#})
+  (( $#lines )) || no_windows
+  if [[ -n $VM_NAME ]]; then
+    lines=(${(M)lines:#*$'\t'$VM_NAME})
+    (( $#lines == 1 )) || die "Encontré $#lines máquinas llamadas «$VM_NAME»." "Found $#lines virtual machines named “$VM_NAME”."
+    line=$lines[1]
+  elif (( $#lines == 1 )); then
+    line=$lines[1]
+  else
+    m "¿Cuál máquina virtual?" "Which virtual machine?"
+    local i choice; for i in {1..$#lines}; do print -r -- "  $i) ${lines[i]#*$'\t'}"; done
+    read -r choice || die "Dime cuál con --vm NOMBRE." "Say which one with --vm NAME."
+    [[ $choice == <1-> ]] && (( choice <= $#lines )) || die "Ese número no está en la lista." "That number is not in the list."
+    line=$lines[choice]
+  fi
+  VM=${line%%$'\t'*}; VM_NAME=${line#*$'\t'}
+}
+
+start_vm() { [[ $(vm_status) == started ]] || utm 'start vm' >/dev/null; }
+
+wait_guest() {   # the QEMU guest agent answers once Windows is up
+  local i
+  for i in {1..90}; do
+    utm 'execute vm at "cmd.exe" with arguments {"/c", "exit 0"}' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  die "Windows no contesta. Revisa que haya terminado de arrancar y que tenga las guest tools de UTM." \
+      "Windows does not answer. Check that it has finished starting and has UTM's guest tools."
+}
+
+shut_down() {
+  utm 'execute vm at "C:\\Windows\\System32\\shutdown.exe" with arguments {"/s", "/t", "0"}' >/dev/null
+  local i
+  for i in {1..90}; do [[ $(vm_status) == stopped ]] && return 0; sleep 2; done
+  die "Windows no se apagó. Apágalo tú desde Inicio y vuelve a correr el comando." \
+      "Windows did not shut down. Shut it down from Start and run the command again."
+}
+
+# guest SCRIPT [seconds] [first line]: runs a PowerShell script in Windows as SYSTEM and prints its output.
+guest() {
+  local script=$1 limit=${2:-120} prefix=${3:-} encoded id reply i
+  encoded=$({ print -r -- "$prefix"; cat "$script" } | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+  id=$(utm 'return id of (execute vm at "powershell.exe" with arguments {"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", item 1 of args} with output capturing)' "$encoded")
+  for (( i = 0; i < limit; i++ )); do
+    reply=$(utm 'set r to get result (guest process id ((item 1 of args) as integer) of vm)
+      if not (exited of r) then return "running"
+      set o to output data of r
+      if o is missing value then set o to ""
+      return "done " & o' "$id")
+    if [[ $reply == done* ]]; then
+      print -r -- "${reply#done }" | base64 -D | tr -d '\r'
+      return 0
+    fi
+    sleep 1
+  done
+  die "Windows tardó demasiado en ${script:t}." "Windows took too long to run ${script:t}."
+}
+
+push() {   # push FILE 'C:\path\in\windows'
+  utm 'set f to open file vm at (item 2 of args) for writing
+    push f from (POSIX file (item 1 of args))' "${1:A}" "$2" >/dev/null
+}
+
+# Runs a script file as the person signed in to Windows (a one-shot scheduled task) and prints its output.
+guest_user() {
+  local script=$1 arguments=${2:-}
+  guest =(print -r -- 'New-Item -ItemType Directory -Force C:\Ventana | Out-Null') 30 >/dev/null
+  push "$script" 'C:\Ventana\user.ps1'
+  guest "$HERE/guest/run-as-user.ps1" 90 "\$arguments = '$arguments'"
+}
+
+expect_ok() {   # shows the output of a guest script and stops if it did not work
+  print -r -- "$1" | sed -n '/^RESULT=/!s/^/    /p'
+  [[ $1 == *RESULT=OK* ]] || die "Ese paso falló dentro de Windows; no seguí." "That step failed inside Windows; stopped there."
+}
+
+# ---------------------------------------------------------------- UTM settings
+
+read_config() {   # hardware <tab> retina <tab> dynamic
+  utm 'set cfg to configuration of vm
+    set d to item 1 of (displays of cfg)
+    return (hardware of d) & tab & (native resolution of d) & tab & (dynamic resolution of d)'
+}
+
+# write_config HARDWARE RETINA DYNAMIC TABLET: TABLET=true makes SPICE leave the pointer to the USB tablet.
+write_config() {
+  utm 'if (status of vm) is not stopped then error "the virtual machine is running"
+    set cfg to configuration of vm
+    set kept to {}
+    repeat with a in (qemu additional arguments of cfg)
+      if (argument string of a) is not "-spice agent-mouse=off" then set end of kept to {argument string:(argument string of a)}
+    end repeat
+    if (item 4 of args) is "true" then set end of kept to {argument string:"-spice agent-mouse=off"}
+    set qemu additional arguments of cfg to kept
+    set ds to displays of cfg
+    set d to item 1 of ds
+    set hardware of d to (item 1 of args)
+    set native resolution of d to ((item 2 of args) is "true")
+    set dynamic resolution of d to ((item 3 of args) is "true")
+    set item 1 of ds to d
+    set displays of cfg to ds
+    update configuration of vm with cfg' "$@" >/dev/null
+}
+
+snapshot_exists() { [[ $(utm 'return count of (every snapshot of vm whose name is (item 1 of args))' "$SNAPSHOT") != 0 ]]; }
+
+# ---------------------------------------------------------------- driver and app
+
+driver_zip_ok() { [[ -f $1 && $(shasum -a 256 "$1" | cut -d' ' -f1) == $DRIVER_SHA256 ]]; }
+
+fetch_driver() {   # leaves the checked driver files in $DRIVER_DIR
+  local cache="$SUPPORT/cache"
+  local zip="$cache/viogpu3d-$DRIVER_VERSION.zip"
+  mkdir -p "$cache"
+  driver_zip_ok "$zip" || curl -fL --progress-bar -o "$zip" "$DRIVER_URL"
+  driver_zip_ok "$zip" || die "El driver descargado no es el esperado; no lo voy a usar." "The downloaded driver is not the expected one; it will not be used."
+  DRIVER_DIR="$cache/viogpu3d-$DRIVER_VERSION"
+  ditto -xk "$zip" "$DRIVER_DIR"
+  local inf; inf=$(find "$DRIVER_DIR" -name viogpu3d.inf | head -1)
+  [[ -n $inf ]] || die "Al driver le faltan archivos." "The driver is missing files."
+  DRIVER_DIR=${inf:h}
+}
+
+push_driver() {   # copies the files to Windows and compares their hashes
+  local f in_windows in_mac
+  guest =(print -r -- 'New-Item -ItemType Directory -Force C:\Ventana\viogpu3d | Out-Null') 30 >/dev/null
+  for f in "$DRIVER_DIR"/*(.); do push "$f" "C:\\Ventana\\viogpu3d\\${f:t}"; done
+  in_windows=$(guest "$HERE/guest/hash-driver.ps1" 60 | grep . | sort)
+  in_mac=$(cd "$DRIVER_DIR" && for f in *(.); do print -r -- "$(shasum -a 256 "$f" | cut -d' ' -f1) $f"; done | sort)
+  [[ $in_windows == $in_mac ]] || die "Los archivos del driver no llegaron completos a Windows." "The driver files did not reach Windows intact."
+}
+
+build_app() {
+  local dest="$APPS/$APP_NAME.app" id="$BUNDLE_PREFIX.${${VM:l}%%-*}" work bundle
+  if [[ -e $dest && $(plutil -extract CFBundleIdentifier raw "$dest/Contents/Info.plist" 2>/dev/null) != $BUNDLE_PREFIX.* ]]; then
+    die "Ya existe «$dest» y no es de Ventana. Usa --app-name con otro nombre." "“$dest” already exists and is not from Ventana. Use --app-name with another name."
+  fi
+  work=$(mktemp -d); bundle="$work/$APP_NAME.app"
+  mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+  swiftc -O -target arm64-apple-macos14 -o "$bundle/Contents/MacOS/Ventana" "$HERE/launcher/main.swift"
+  if [[ $ICON == *.icns ]]; then
+    cp "$ICON" "$bundle/Contents/Resources/Icon.icns"
+  else
+    local png="$work/icon.png" iconset="$work/Icon.iconset" s
+    if [[ -n $ICON ]]; then sips -s format png "$ICON" --out "$png" >/dev/null; else swift "$HERE/launcher/make-icon.swift" "$png"; fi
+    mkdir "$iconset"
+    for s in 16 32 128 256 512; do
+      sips -z $s $s "$png" --out "$iconset/icon_${s}x${s}.png" >/dev/null
+      sips -z $((s * 2)) $((s * 2)) "$png" --out "$iconset/icon_${s}x${s}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/Icon.icns"
+  fi
+  local plist="$bundle/Contents/Info.plist" key value
+  plutil -create xml1 "$plist"
+  for key value in CFBundleName "$APP_NAME" CFBundleDisplayName "$APP_NAME" CFBundleIdentifier "$id" \
+      CFBundleExecutable Ventana CFBundleIconFile Icon CFBundlePackageType APPL CFBundleShortVersionString 1.0 \
+      CFBundleVersion 1 LSMinimumSystemVersion 14.0 VentanaVMID "$VM" \
+      NSAppleEventsUsageDescription "$(m "$APP_NAME usa UTM por detrás para encender y apagar Windows." "$APP_NAME uses UTM behind the scenes to start and shut down Windows.")"; do
+    plutil -insert $key -string "$value" "$plist"
+  done
+  plutil -insert NSHighResolutionCapable -bool true "$plist"
+  codesign --force --sign - "$bundle" 2>/dev/null
+  rm -rf "${APPS:?}/${APP_NAME:?}.app"     # only reached if it is missing or one of ours
+  ditto "$bundle" "$dest"
+  rm -rf "${work:?}"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$dest"
+  print -r -- "    $dest"
+}
+
+# ---------------------------------------------------------------- commands
+
+check_mac() {
+  autoload -Uz is-at-least
+  [[ $(uname -m) == arm64 ]] || die "Ventana necesita una Mac con chip de Apple." "Ventana needs a Mac with Apple silicon."
+  is-at-least 14.0 "$(sw_vers -productVersion)" || die "Ventana necesita macOS 14 o más nuevo." "Ventana needs macOS 14 or later."
+  local version
+  version=$(plutil -extract CFBundleShortVersionString raw /Applications/UTM.app/Contents/Info.plist 2>/dev/null) ||
+    die "No encontré UTM en Aplicaciones. Bájalo gratis de https://mac.getutm.app" "UTM is not in Applications. Get it for free at https://mac.getutm.app"
+  is-at-least $MIN_UTM "$version" || die "Tu UTM es $version; hace falta $MIN_UTM o más nuevo." "Your UTM is $version; $MIN_UTM or later is needed."
+}
+
+cmd_install() {
+  xcrun --find swiftc >/dev/null 2>&1 || die "Faltan las herramientas de Apple. Instálalas con: xcode-select --install" "Apple's command line tools are missing. Install them with: xcode-select --install"
+  if (( GPU )) && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+    die "La aceleración de UTM usa Rosetta. Instálala con: softwareupdate --install-rosetta" "UTM's acceleration uses Rosetta. Install it with: softwareupdate --install-rosetta"
+  fi
+  [[ -z $ICON || -f $ICON ]] || die "No encontré el ícono $ICON" "Icon not found: $ICON"
+  choose_vm
+  APP_NAME=${APP_NAME:-$VM_NAME}
+  [[ $APP_NAME != */* && $APP_NAME != .* ]] || die "Ese nombre no sirve para una app; usa --app-name." "That name cannot be used for an app; use --app-name."
+
+  m "Voy a ajustar «$VM_NAME». Windows se va a apagar y prender solo varias veces: guarda y cierra lo que tengas abierto." \
+    "About to tune “$VM_NAME”. Windows will shut down and start by itself a few times: save and close your work."
+  confirm "¿Seguimos?" "Continue?" || exit 0
+
+  step "Prendiendo Windows" "Starting Windows"
+  start_vm; wait_guest
+  local state replace=0
+  state=$(guest "$HERE/guest/check.ps1" 90)
+  print -r -- "$state" | sed 's/^/    /'
+  [[ $state == *arch=ARM64* ]] || die "Ventana es para Windows 11 ARM." "Ventana is for Windows 11 ARM."
+  if (( GPU )) && [[ $state != *driver3d=running* ]]; then replace=1; fi
+
+  if (( replace )); then
+    step "Copiando a Windows el driver de video de UTM ($DRIVER_VERSION)" "Copying UTM's video driver ($DRIVER_VERSION) to Windows"
+    fetch_driver; push_driver
+  fi
+
+  # The backup comes before any change inside Windows, and needs it shut down.
+  if (( SNAPSHOTS )) && ! snapshot_exists; then
+    step "Guardando una copia de seguridad" "Making a backup"
+    shut_down
+    utm 'create snapshot vm named (item 1 of args)' "$SNAPSHOT" >/dev/null
+    start_vm; wait_guest
+  fi
+
+  step "Preparando el mouse y el apagado" "Preparing the mouse and the shutdown"
+  expect_ok "$(guest "$HERE/guest/prepare.ps1" 90 "\$replaceDriver = $replace")"
+  shut_down
+
+  step "Ajustando UTM: mouse, GPU y Retina" "Tuning UTM: mouse, GPU and Retina"
+  mkdir -p "$SUPPORT"
+  local config; config=$(read_config)
+  local -a now; now=("${(@ps:\t:)config}")
+  [[ -f $SUPPORT/$VM.before ]] || print -r -- "$config" > "$SUPPORT/$VM.before"
+  if (( GPU )); then write_config virtio-ramfb-gl true true true
+  else write_config "$now[1]" "$now[2]" "$now[3]" true; fi
+  print -r -- "    $(read_config | tr '\t' ' ')"
+
+  if (( replace )); then
+    step "Instalando el driver de video en Windows" "Installing the video driver in Windows"
+    start_vm; wait_guest; sleep 10
+    expect_ok "$(guest "$HERE/guest/install-driver.ps1" 300)"
+    shut_down
+  fi
+
+  step "Creando la app" "Building the app"
+  build_app
+
+  step "Comprobando" "Checking"
+  start_vm; wait_guest; sleep 10
+  state=$(guest "$HERE/guest/check.ps1" 90)
+  print -r -- "$state" | sed 's/^/    /'
+  if (( GPU )) && [[ $state != *driver3d=running* ]]; then
+    die "El driver de video no arrancó. Para regresar: $CMD undo --restore" "The video driver did not start. To go back: $CMD undo --restore"
+  fi
+  shut_down
+
+  print
+  m "✓ Listo. Abre «$APP_NAME» desde Aplicaciones o Spotlight; arrástrala al Dock si la quieres ahí.
+  La primera vez, macOS pregunta si puede controlar UTM: dale Permitir.
+  Si en pantalla completa ves todo muy chiquito, corre:  $CMD scale 200
+  Cuando estés a gusto, borra la copia de seguridad para liberar espacio:  $CMD clean" \
+"✓ Done. Open “$APP_NAME” from Applications or Spotlight; drag it to the Dock if you want it there.
+  The first time, macOS asks whether it can control UTM: choose Allow.
+  If everything looks tiny in full screen, run:  $CMD scale 200
+  Once you are happy, delete the backup to free up space:  $CMD clean"
+}
+
+cmd_status() {
+  choose_vm
+  print -r -- "$VM_NAME: $(vm_status)"
+  print -r -- "UTM: $(read_config | tr '\t' ' ')"
+  if [[ $(vm_status) == started ]]; then guest "$HERE/guest/check.ps1" 90; fi
+  if snapshot_exists; then m "Copia de seguridad: sí" "Backup: yes"; else m "Copia de seguridad: no" "Backup: no"; fi
+}
+
+need_running() { [[ $(vm_status) == started ]] || die "Prende Windows primero." "Start Windows first."; wait_guest; }
+need_stopped() { [[ $(vm_status) == stopped ]] || die "Apaga Windows primero (Inicio → Apagar)." "Shut Windows down first (Start → Shut down)."; }
+
+cmd_scale() {
+  [[ $1 == <100-500> ]] || die "Di el porcentaje, por ejemplo: $CMD scale 200" "Give the percentage, for example: $CMD scale 200"
+  choose_vm; need_running
+  local out; out=$(guest_user "$HERE/guest/scale.ps1" "-Percent $1")
+  expect_ok "$out"
+  if [[ $out == *"scale=$1"[^0-9]* ]]; then m "✓ Listo." "✓ Done."
+  else m "Windows no permite $1 % con la ventana de este tamaño. Pon Windows en pantalla completa y repite." \
+         "Windows does not allow $1% with the window at this size. Make Windows full screen and try again."; fi
+}
+
+cmd_mac_folder() {
+  choose_vm; need_running
+  m "La carpeta abre los archivos reales de tu Mac: lo que borres ahí se borra en la Mac." \
+    "The folder opens the real files on your Mac: whatever you delete there is deleted on the Mac."
+  expect_ok "$(guest "$HERE/guest/mac-folder.ps1" 60)"
+  m "✓ La carpeta «Mac» está en el escritorio de Windows." "✓ The “Mac” folder is on the Windows desktop."
+}
+
+cmd_clean() {
+  choose_vm
+  snapshot_exists || { m "No hay copia de seguridad que borrar." "There is no backup to delete."; return 0; }
+  need_stopped
+  confirm "¿Borro la copia de seguridad? Ya no podrás regresar con undo --restore." "Delete the backup? undo --restore will no longer be possible." || exit 0
+  utm 'delete snapshot (first snapshot of vm whose name is (item 1 of args))' "$SNAPSHOT" >/dev/null
+  if snapshot_exists; then die "UTM no la borró." "UTM did not delete it."; fi
+  m "✓ Borrada." "✓ Deleted."
+}
+
+cmd_undo() {
+  choose_vm
+  if (( RESTORE )); then
+    snapshot_exists || die "No hay copia de seguridad; no puedo regresar Windows." "There is no backup; Windows cannot be taken back."
+    need_stopped
+    m "Windows va a regresar a como estaba antes de instalar Ventana. TODO lo que hayas hecho ahí desde entonces se pierde." \
+      "Windows will go back to how it was before installing Ventana. EVERYTHING you did there since then is lost."
+    confirm "¿Regreso Windows?" "Take Windows back?" || exit 0
+    utm 'restore (first snapshot of vm whose name is (item 1 of args))' "$SNAPSHOT" >/dev/null
+    if [[ -f $SUPPORT/$VM.before ]]; then
+      local config; config=$(<"$SUPPORT/$VM.before")
+      local -a before; before=("${(@ps:\t:)config}")
+      write_config "$before[1]" "$before[2]" "$before[3]" false
+      rm -f "${SUPPORT:?}/${VM:?}.before"
+    fi
+    m "✓ Windows regresó a la copia de seguridad." "✓ Windows is back to the backup."
+  fi
+  local app name
+  for app in $APPS/*.app(N); do
+    [[ $(plutil -extract VentanaVMID raw "$app/Contents/Info.plist" 2>/dev/null) == $VM ]] || continue
+    name=${app:t}
+    rm -rf "${APPS:?}/${name:?}"
+    m "✓ Quité $app" "✓ Removed $app"
+  done
+}
+
+# ---------------------------------------------------------------- arguments
+
+VM= VM_NAME= APP_NAME= ICON= GPU=1 SNAPSHOTS=1 ASSUME_YES=0 RESTORE=0
+command=${1:-help}
+if (( $# )); then shift; fi
+typeset -a rest_args; rest_args=()
+while (( $# )); do
+  case $1 in
+    --vm|--app-name|--icon)
+      if (( $# < 2 )); then usage; exit 1; fi
+      case $1 in --vm) VM_NAME=$2 ;; --app-name) APP_NAME=$2 ;; --icon) ICON=$2 ;; esac
+      shift ;;
+    --no-gpu) GPU=0 ;;
+    --no-snapshot) SNAPSHOTS=0 ;;
+    --yes) ASSUME_YES=1 ;;
+    --restore) RESTORE=1 ;;
+    -*) usage; exit 1 ;;
+    *) rest_args+=("$1") ;;
+  esac
+  shift
+done
+
+case $command in
+  install) check_mac; cmd_install ;;
+  status) check_mac; cmd_status ;;
+  scale) check_mac; cmd_scale "${rest_args[1]:-}" ;;
+  mac-folder) check_mac; cmd_mac_folder ;;
+  clean) check_mac; cmd_clean ;;
+  undo) check_mac; cmd_undo ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac

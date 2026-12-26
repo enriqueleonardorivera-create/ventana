@@ -1,0 +1,8 @@
+.DS_Store
+# Never publish disk images, installers or keys.
+*.utm
+*.qcow2
+*.img
+*.iso
+*.zip
+*.app
